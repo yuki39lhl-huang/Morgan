@@ -27,12 +27,17 @@ class CircuitBreaker:
         self.paused_until: Optional[datetime] = None
         self.consecutive_losses = 0
 
-    def _roll_day(self):
-        today = datetime.now().date()
+    def _roll_day(self, today=None):
+        today = today or datetime.now().date()
         if today != self.reset_date:
             self.daily_pnl = 0.0
             self.reset_date = today
             self.consecutive_losses = 0  # 每日重置连亏计数
+
+    def reconcile_daily_pnl(self, today, pnl: Optional[float]):
+        self._roll_day(today)
+        if pnl is not None:
+            self.daily_pnl = pnl
 
     def record_trade(self, pnl: float):
         self._roll_day()

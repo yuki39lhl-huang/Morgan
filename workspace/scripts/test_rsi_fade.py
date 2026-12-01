@@ -2,10 +2,12 @@
 """候选 N：单币 RSI(14) 极值反向。不下载。不改 F–M 的常量，实盘上限仍全 0。"""
 import io
 import json
+import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import closing, redirect_stdout
 from datetime import datetime, timezone
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 
@@ -51,15 +53,37 @@ class TestRsiFade(unittest.TestCase):
         self.assertEqual(hb.SAMPLE_IN_END, "2026-10-04")
         self.assertEqual(hb.PASS_OOS_MIN, 30)
 
+    def test_rsi_attribution_uses_confirmed_fill_and_keeps_the_original(self):
+        import trade_db
+        from crypto_signal_monitor import _record_confirmed_rsi_opens
+
+        ts = "2026-11-23T17:01:03.712000"
+        sol = {"symbol": "SOL", "type": "SHORT", "strategy": "rsi_fade",
+               "trade_id": "sol-short", "entry_time": ts, "score": 71}
+        fill = {"symbol": "SOL", "type": "SHORT", "amount": 2.76, "entry_price": 72.38}
+        with tempfile.TemporaryDirectory() as temp, patch.object(trade_db, "DB_PATH", str(Path(temp) / "trades.db")):
+            trade_db.init_db()
+            _record_confirmed_rsi_opens([sol], [])
+            _record_confirmed_rsi_opens([sol], [{**fill, "type": "LONG"}])
+            _record_confirmed_rsi_opens([sol], [{**fill, "amount": 0}])
+            with closing(trade_db.connect(readonly=True)) as db:
+                self.assertEqual(db.execute("SELECT count(*) FROM trades").fetchone()[0], 0)
+            _record_confirmed_rsi_opens([sol], [fill])
+            _record_confirmed_rsi_opens([sol], [{**fill, "entry_price": 73}])
+            trade_db.insert_close("sol-short", ts, 1.0, 0.01, "rsi_test")
+            with closing(trade_db.connect(readonly=True)) as db:
+                rows = db.execute("SELECT ts, entry_price, regime, ai_direction, close_reason FROM v_trade_attribution").fetchall()
+                self.assertEqual([tuple(row) for row in rows], [(ts, 72.38, "rsi", None, "rsi_test")])
+
     def test_live_trial_is_small_and_testnet_only(self):
         import rsi_fade as rf
 
         cfg = json.loads((Path(__file__).resolve().parent / "config.json").read_text())
         self.assertEqual(
             cfg["max_positions_per_symbol"],
-            {"BTC": 1, "ETH": 1, "SOL": 1, "BNB": 1, "DOT": 1, "LINK": 1, "XRP": 1},
+            {"BTC": 1, "ETH": 1, "SOL": 1, "BNB": 1, "DOT": 1, "LINK": 1, "XRP": 1, "DOGE": 1, "ADA": 1},
         )
-        self.assertEqual(cfg["max_positions"], 4)
+        self.assertEqual(cfg["max_positions"], 5)
         self.assertEqual(cfg["entry_strategy"], "rsi_fade")
         self.assertEqual(cfg["total_capital"], 100)
         self.assertAlmostEqual(cfg["position_size_pct"], 0.20)
