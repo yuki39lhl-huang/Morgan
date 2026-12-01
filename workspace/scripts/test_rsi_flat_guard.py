@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """心跳超时兜底：模拟 monitor 被杀，只能平仓一次。不碰交易所。"""
-import subprocess
+import json
 import unittest
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -133,28 +133,20 @@ class TestFlatOnce(unittest.TestCase):
         long_pos = dict(pos, type="LONG", trade_id="link-long")
         self.assertEqual(close_params(long_pos, 1)["side"], "SELL")
 
-    def test_rsi_exit_rules_and_config_untouched(self):
+    def test_rsi_exit_rules_and_shared_capacity(self):
         self.assertEqual(rf.RSI_N, 14)
         self.assertEqual(rf.RSI_HIGH, 70.0)
         self.assertEqual(rf.RSI_LOW, 30.0)
         self.assertEqual(rf.RSI_MID, 50.0)
         self.assertEqual(rf.RSI_HOLD_H, 24)
         self.assertEqual(rf.TRIAL_NOTIONAL, 200.0)
-        self.assertEqual(rf.TRIAL_MAX_CONCURRENT, 4)
-        root = Path(__file__).resolve().parents[2]
-        import json
-        old = json.loads(subprocess.check_output(
-            ["git", "show", "eabfe51:workspace/scripts/config.json"],
-            cwd=root,
-        ))
-        new = json.loads((root / "workspace/scripts/config.json").read_text())
-        self.assertEqual(new["max_positions"], 4)
-        self.assertEqual(new["rsi_fade"]["max_concurrent"], 4)
-        for key in ("leverage", "total_capital", "position_size_pct", "entry_strategy", "binance_testnet"):
-            self.assertEqual(new[key], old[key])
-        self.assertEqual(new["max_positions_per_symbol"], old["max_positions_per_symbol"])
-        for key in ("period", "high", "low", "mid", "max_hold_hours", "notional_usdt", "symbols", "enabled"):
-            self.assertEqual(new["rsi_fade"][key], old["rsi_fade"][key])
+        self.assertEqual(rf.TRIAL_MAX_CONCURRENT, 5)
+        config = json.loads(Path(__file__).with_name("config.json").read_text())
+        self.assertEqual(config["max_positions"], 5)
+        self.assertEqual(config["rsi_fade"]["max_concurrent"], config["max_positions"])
+        self.assertTrue(rf.rules_match(config["rsi_fade"]))
+        self.assertTrue(rf.testnet_ok(config))
+        self.assertEqual(config["entry_strategy"], "rsi_fade")
         watchdog = (Path(__file__).resolve().parent / "crypto_monitor_watchdog.py").read_text()
         self.assertIn("production_tick", watchdog)
 

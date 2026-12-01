@@ -319,12 +319,9 @@ class TestHourlyBroadcast(unittest.TestCase):
 
     def test_push_sends_broadcast_card(self):
         import json
-        import sys
-        import types
-        fake = types.ModuleType("binance_auto_trade")
-        fake.get_all_positions = lambda: []
-        fake.as_position_list = lambda rows: rows or []
-        sys.modules["binance_auto_trade"] = fake
+        import binance_auto_trade as trading
+
+        self.enterContext(patch.object(trading, "get_all_positions", return_value=[]))
         with patch.object(nl, "_fetch_24h_tickers", return_value={}), \
              patch("feishu_helper.upload_message_image", return_value=None), \
              patch.object(nl, "push_feishu_card", return_value=True) as push:
@@ -347,8 +344,8 @@ class TestHourlyBroadcast(unittest.TestCase):
         self.assertNotIn("贪婪", blob)
         self.assertEqual(len(elements[0]["columns"]), 3)
         coin_rows = _coin_rows(elements)
-        self.assertEqual([len(row["columns"]) for row in coin_rows], [2, 2, 2, 2, 2, 2, 2])
-        self.assertIn("XRP", json.dumps(coin_rows[-1], ensure_ascii=False))
+        self.assertEqual([len(row["columns"]) for row in coin_rows], [2] * 9)
+        self.assertIn("ADA", json.dumps(coin_rows[-1], ensure_ascii=False))
 
     def test_market_picture_is_one_image(self):
         import io
@@ -381,7 +378,7 @@ class TestHourlyBroadcast(unittest.TestCase):
         )
         image = Image.open(io.BytesIO(png))
         self.assertEqual(image.mode, "RGB")
-        self.assertEqual(image.size[0], 720)
+        self.assertGreaterEqual(image.size[0], 1400)
         self.assertGreater(image.size[1], 200)
         self.assertLess(image.size[1], 1600)
         self.assertIsNone(image.getcolors(8))
@@ -407,3 +404,45 @@ class TestHourlyBroadcast(unittest.TestCase):
         blob = json.dumps(fallback, ensure_ascii=False)
         self.assertIn("ETH", blob)
         self.assertNotIn('"tag": "img"', blob)
+
+    def test_spark_color_follows_the_24h_change(self):
+        import io
+        from PIL import Image
+
+        def cell(symbol, change, closes):
+            return {
+                "symbol": symbol,
+                "price_txt": "$1.00",
+                "change": change,
+                "change_md": nl.format_change_md(change),
+                "rsi": 45.0,
+                "layout": "rsi",
+                "side": "",
+                "closes": closes,
+            }
+
+        def spark_counts(change, closes):
+            png = nl.render_market_card_png(
+                daily_pnl=0, floating=0, position_count=0, max_positions=4,
+                cells=[cell("BTC", change, closes)],
+                now=__import__("datetime").datetime(2026, 11, 18, 21, 0),
+                signal="无信号",
+            )
+            image = Image.open(io.BytesIO(png))
+            width, height = image.size
+            green = red = 0
+            for y in range(height):
+                for x in range(width - 340, width - 40):
+                    r, g, b = image.getpixel((x, y))
+                    if g > 160 and g > r + 30:
+                        green += 1
+                    elif r > 160 and r > g + 30:
+                        red += 1
+            return green, red
+
+        btc_green, btc_red = spark_counts(0.12, [100 - i for i in range(24)])
+        eth_green, eth_red = spark_counts(-0.40, [100 + i for i in range(24)])
+        self.assertGreater(btc_green, 0)
+        self.assertEqual(btc_red, 0)
+        self.assertGreater(eth_red, 0)
+        self.assertEqual(eth_green, 0)

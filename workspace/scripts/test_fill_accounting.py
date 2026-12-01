@@ -1,5 +1,6 @@
 """平仓记账：部分成交与 reduceOnly 拒绝。回放 2026-11-05～07 的测试网成交。"""
 import unittest
+from unittest.mock import patch
 
 from fill_accounting import (
     book_realized,
@@ -110,14 +111,25 @@ class TestClosePaths(unittest.TestCase):
         self.calls = []
         self.recorded = []
         self.amt = 152.1
+        self.enterContext(patch("rsi_flat_guard.flat_claim_blocks", return_value=(False, "")))
+        self.addCleanup(setattr, el.time, "sleep", el.time.sleep)
+        for name in ("format_quantity", "cancel_algo_orders", "write_alert", "push_signal_alert",
+                     "record_close", "cooldown_manager", "_exchange_position", "_rsi_exit_position",
+                     "place_order", "request"):
+            self.addCleanup(setattr, el, name, getattr(el, name))
         el.time.sleep = lambda *_a, **_k: None
         el.format_quantity = lambda _symbol, quantity, *_a, **_k: round(float(quantity), 4)
         el.cancel_algo_orders = lambda *_a, **_k: None
         el.write_alert = lambda *_a, **_k: None
         el.push_signal_alert = lambda *_a, **_k: None
-        el.record_close = lambda *a, **_k: self.recorded.append(a)
+        def record_close(*args, **kwargs):
+            self.recorded.append((args, kwargs))
+            return args[1]
+
+        el.record_close = record_close
         el.cooldown_manager = None
         el._exchange_position = lambda _symbol: (True, "SHORT", self.amt)
+        el._rsi_exit_position = el._exchange_position
 
     def _pos(self):
         return {
@@ -140,14 +152,16 @@ class TestClosePaths(unittest.TestCase):
             return {"success": False, "order": {"code": -2022, "msg": "ReduceOnly Order is rejected."}}
 
         self.el.place_order = place_order
-        self.el.request = lambda *_a, **_k: [dict(XRP_TRADE)]
+        self.el.request = lambda *_a, **_k: [dict(XRP_TRADE, id=1)]
         pos = self._pos()
         pnl, closed = self.el.close_position(pos, "rsi_mid", 1.0, 1.305)
         self.assertFalse(closed)
         self.assertAlmostEqual(pnl, 0.12177, places=5)
         self.assertAlmostEqual(pos["qty"], 139.8, places=4)
         self.assertEqual(self.calls, [True, True])
-        self.assertAlmostEqual(self.recorded[0][1], 0.12177, places=5)
+        args, kwargs = self.recorded[0]
+        self.assertAlmostEqual(args[1], 0.12177, places=5)
+        self.assertEqual(len(kwargs["exchange_fills"]), 1)
         self.assertTrue(pos.get("_book_pnl"))
 
     def test_reduce_only_reject_never_sends_a_normal_order(self):

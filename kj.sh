@@ -1,427 +1,397 @@
 #!/bin/bash
-# v3.24 - 一键 kj：网关密钥改为运行时注入（openclaw.template.json + secrets.json → openclaw.json）
-# v3.23 - 一键 kj：修复 Gateway 启动误杀与误报（启动后不再主动 stop、就绪等待放宽到 300s）
-# v3.22 - 一键 kj：强化 Gateway/锁/端口清理，Termux 重启后也可直接 kj
-# 关键：openclaw 启动时屏蔽全局代理（飞书必须直连）
+# 启动缺少的 Morgan 服务。--restart 可重启本机已核验的服务。
+set -u
 
-SCRIPT_DIR="/root/.openclaw/workspace/scripts"
-OPENCLAW_LOG_ROOT="/root/.openclaw/logs"
-mkdir -p "$OPENCLAW_LOG_ROOT"/{trading,watchdog,news,clash,alerts,gateway}/archive
-PID_FILE="/tmp/crypto_monitor.pid"
-GATEWAY_PID_FILE="/tmp/openclaw_gateway.pid"
+KJ_PATH="$(readlink -f -- "${BASH_SOURCE[0]}")" || exit 1
+ROOT_DIR="${KJ_PATH%/*}"
+SCRIPT_DIR="$ROOT_DIR/workspace/scripts"
+LOG_DIR="$ROOT_DIR/logs"
+RUN_DIR="$LOG_DIR/run"
+SYSTEM_NODE=/usr/bin/node
+OPENCLAW_ENTRY=/usr/bin/openclaw
 GATEWAY_PORT="${OPENCLAW_GATEWAY_PORT:-18789}"
-SYSTEM_NODE="/usr/bin/node"
-OPENCLAW_ENTRY="/usr/bin/openclaw"
+DASHBOARD_PORT=18652
+CLASH_PORT=7890
+CLASH_PROXY_URL="http://127.0.0.1:$CLASH_PORT"
+MONITOR_PID_FILE=/tmp/crypto_monitor.pid
+GATEWAY_PID_FILE=/tmp/openclaw_gateway.pid
+MONITOR_LOCK="$LOG_DIR/trading/monitor.instance.lock"
+DIRECT_ENV=(env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u all_proxy -u ALL_PROXY)
+MORGAN_ENV=(env -u all_proxy -u ALL_PROXY
+    "http_proxy=$CLASH_PROXY_URL" "https_proxy=$CLASH_PROXY_URL"
+    "HTTP_PROXY=$CLASH_PROXY_URL" "HTTPS_PROXY=$CLASH_PROXY_URL"
+    no_proxy=localhost,127.0.0.1,::1 NO_PROXY=localhost,127.0.0.1,::1)
+FAILURES=()
+SERVICE_PID=
+SERVICE_STARTED=false
 
-GREEN='\033[0;32m'
-YELLOW='\033[1;33m'
-RED='\033[0;31m'
-BLUE='\033[0;34m'
-NC='\033[0m'
+fail() {
+    printf '失败 · %s\n' "$*" >&2
+    FAILURES+=("$*")
+}
 
-export NODE_COMPILE_CACHE=/var/tmp/openclaw-compile-cache
-export OPENCLAW_NO_RESPAWN=1
-mkdir -p /var/tmp/openclaw-compile-cache /tmp/openclaw
+matches_service() {
+    local service=$1 pid=$2 cwd
+    local -a args=()
+    [[ "$pid" =~ ^[1-9][0-9]*$ && -O "/proc/$pid" ]] || return 1
+    mapfile -d '' -t args < "/proc/$pid/cmdline" 2>/dev/null || return 1
+    (( ${#args[@]} )) || return 1
+    case "$service" in
+        mihomo)
+            [[ "${args[0]}" == "$SCRIPT_DIR/mihomo" && "${args[4]:-}" == "$SCRIPT_DIR/clash-config.yaml" ]]
+            ;;
+        gateway)
+            [[ "${args[0]}" == openclaw-gateway || (
+                "${args[0]}" == "$SYSTEM_NODE" && "${args[1]:-}" == "$OPENCLAW_ENTRY"
+                && "${args[2]:-}" == gateway ) ]]
+            ;;
+        *.py)
+            [[ "${args[0]##*/}" =~ ^python3([.][0-9]+)?$ ]] || return 1
+            case "$service" in
+                jin10_collector.py|news_entry_shadow.py|news_digest.py|mainnet_rsi_shadow.py|mainnet_account_reader.py)
+                    [[ "${args[2]:-}" == --watch ]] || return 1 ;;
+            esac
+            [[ "${args[1]:-}" == "$SCRIPT_DIR/$service" ]] && return 0
+            [[ "${args[1]:-}" == "$service" || "${args[1]:-}" == "./$service" ]] || return 1
+            cwd=$(readlink -f -- "/proc/$pid/cwd") || return 1
+            [[ "$cwd" == "$SCRIPT_DIR" ]]
+            ;;
+    esac
+}
 
-echo -e "\n${BLUE}==============================================${NC}"
-echo -e "${BLUE}🚀 加密货币监控系统启动 (v3.24)${NC}"
-echo -e "${BLUE}时间: $(date '+%Y-%m-%d %H:%M:%S')${NC}"
-echo -e "${BLUE}==============================================${NC}\n"
+gateway_process_start() {
+    local pid=$1 stat
+    local -a fields=()
+    [[ "$pid" =~ ^[1-9][0-9]*$ && -O "/proc/$pid" ]] || return 1
+    { IFS= read -r stat < "/proc/$pid/stat"; } 2>/dev/null || return 1
+    read -r -a fields <<< "${stat##*) }"
+    [[ ${fields[0]:-} != Z && ${fields[19]:-} =~ ^[0-9]+$ ]] || return 1
+    printf '%s\n' "${fields[19]}"
+}
 
-chmod +x "$SCRIPT_DIR/mihomo" 2>/dev/null || true
-chmod +x "/root/.openclaw/kj.sh" 2>/dev/null || true
+tracked_gateway_pid() {
+    local pid started
+    { read -r pid started < "$GATEWAY_PID_FILE"; } 2>/dev/null || return 1
+    [[ -n "$started" && "$(gateway_process_start "$pid")" == "$started" ]] || return 1
+    printf '%s\n' "$pid"
+}
 
-# ── 进程清理（避免管道子 shell 导致 kill 无效）──
-kill_pids_matching() {
-    local sig="$1"
-    shift
-    local pat pid
-    for pat in "$@"; do
-        while IFS= read -r pid; do
-            [ -z "$pid" ] && continue
-            [ "$pid" = "$$" ] && continue
-            [ "$pid" = "$PPID" ] && continue
-            kill "$sig" "$pid" 2>/dev/null || true
-        done < <(pgrep -f "$pat" 2>/dev/null || true)
+service_pids() {
+    local service=$1 pid tracked= pattern="$1"
+    if [[ "$service" == gateway ]]; then
+        pattern='openclaw-gateway|/usr/bin/openclaw gateway'
+        # OpenClaw uses the generic process title "openclaw" while loading plugins.
+        if tracked=$(tracked_gateway_pid); then printf '%s\n' "$tracked"; fi
+    fi
+    while IFS= read -r pid; do
+        if [[ "$pid" != "$tracked" ]] && matches_service "$service" "$pid"; then
+            printf '%s\n' "$pid"
+        fi
+    done < <(pgrep -f -- "$pattern")
+}
+
+stop_service() {
+    local service=$1 pid tracked
+    local -a pids=()
+    mapfile -t pids < <(service_pids "$service")
+    (( ${#pids[@]} )) || return 0
+    if [[ "$service" == gateway ]]; then
+        tracked=$(tracked_gateway_pid) || return 1
+        [[ "${#pids[@]}" -eq 1 && "${pids[0]}" == "$tracked" ]] || return 1
+    fi
+    for pid in "${pids[@]}"; do
+        if [[ "$service" == gateway ]]; then
+            [[ "$(tracked_gateway_pid)" == "$pid" ]] && kill -TERM "$pid" || return 1
+        elif matches_service "$service" "$pid"; then
+            kill -TERM "$pid" || return 1
+        fi
     done
-}
-
-free_gateway_port() {
-    if command -v fuser >/dev/null 2>&1; then
-        fuser -k "${GATEWAY_PORT}/tcp" 2>/dev/null || true
-    elif command -v lsof >/dev/null 2>&1; then
-        local pids
-        pids=$(lsof -ti ":${GATEWAY_PORT}" 2>/dev/null || true)
-        [ -n "$pids" ] && kill -9 $pids 2>/dev/null || true
-    fi
-}
-
-clear_gateway_locks() {
-    rm -f /tmp/openclaw/*.lock 2>/dev/null || true
-    rm -f /tmp/openclaw-*/gateway*.lock 2>/dev/null || true
-    find /tmp -maxdepth 2 -name 'gateway.*.lock' -delete 2>/dev/null || true
-}
-
-stop_openclaw_gateway() {
-    echo -e "${BLUE}   停止 OpenClaw Gateway...${NC}"
-
-    # 官方 stop（用系统 Node，避免 Termux 默认 node 版本不对）
-    if [ -x "$SYSTEM_NODE" ] && [ -f "$OPENCLAW_ENTRY" ]; then
-        timeout 20 env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u all_proxy -u ALL_PROXY \
-            NO_PROXY="*" no_proxy="*" \
-            "$SYSTEM_NODE" "$OPENCLAW_ENTRY" gateway stop >/dev/null 2>&1 || true
-    fi
-
-    # pid 文件里的可能是 nohup 壳进程，真正常驻多为 openclaw-gateway
-    if [ -f "$GATEWAY_PID_FILE" ]; then
-        local old
-        old=$(cat "$GATEWAY_PID_FILE" 2>/dev/null)
-        if [ -n "$old" ]; then
-            kill "$old" 2>/dev/null || true
-            sleep 1
-            kill -9 "$old" 2>/dev/null || true
-        fi
-    fi
-
-    kill_pids_matching TERM \
-        "openclaw-gateway" \
-        "openclaw gateway" \
-        "node.*openclaw.*gateway" \
-        "node /usr/bin/openclaw gateway" \
-        "node.*openclaw/dist"
-    sleep 2
-    kill_pids_matching -9 \
-        "openclaw-gateway" \
-        "openclaw gateway" \
-        "node.*openclaw.*gateway" \
-        "node /usr/bin/openclaw gateway" \
-        "node.*openclaw/dist"
-
-    free_gateway_port
-    clear_gateway_locks
-    # 等待端口真正释放（该环境 fuser/lsof 常不可用），避免新实例启动时被旧端口阻塞交接
-    for _ in $(seq 1 15); do
-        if timeout 1 bash -c "</dev/tcp/127.0.0.1/$GATEWAY_PORT" 2>/dev/null; then
-            sleep 1
-        else
-            break
-        fi
-    done
-    rm -f "$GATEWAY_PID_FILE" 2>/dev/null || true
-
-    if is_gateway_running; then
-        echo -e "${YELLOW}   ⚠️ 仍有 openclaw-gateway 进程，再次强杀...${NC}"
-        kill_pids_matching -9 "openclaw-gateway"
-        sleep 1
-    fi
-}
-
-is_gateway_running() {
-    # Termux/PRoot 下 comm 常被截断为 openclaw-gatewa，不能用 pgrep -x
-    pgrep -f '[o]penclaw-gateway' >/dev/null 2>&1
-}
-
-resolve_gateway_pid() {
-    pgrep -f '[o]penclaw-gateway' 2>/dev/null | head -1
-}
-
-echo -e "${BLUE}🧹 清理旧进程（避免重复运行）...${NC}"
-
-stop_openclaw_gateway
-
-kill_pids_matching TERM \
-    "crypto_signal_monitor.py" \
-    "crypto_monitor_watchdog.py" \
-    "news_fetcher_daemon.py" \
-    "crypto_news_fetcher.py" \
-    "reminder_scheduler.py" \
-    "weekly_scheduler.py" \
-    "/root/.openclaw/workspace/scripts/mihomo"
-sleep 2
-kill_pids_matching -9 \
-    "crypto_signal_monitor.py" \
-    "crypto_monitor_watchdog.py" \
-    "news_fetcher_daemon.py" \
-    "crypto_news_fetcher.py" \
-    "reminder_scheduler.py" \
-    "weekly_scheduler.py" \
-    "/root/.openclaw/workspace/scripts/mihomo"
-
-rm -f "$PID_FILE" /tmp/crypto_monitor.lock 2>/dev/null || true
-
-echo -e "${GREEN}✅ 旧进程清理完成${NC}"
-
-if [ -f "$SCRIPT_DIR/mihomo" ] && [ ! -x "$SCRIPT_DIR/mihomo" ]; then
-    chmod +x "$SCRIPT_DIR/mihomo"
-    echo -e "${YELLOW}🔧 已自动修复 mihomo 执行权限${NC}"
-fi
-
-# 订阅节点同步（节点文件缺失或超 24h 时刷新；失败时沿用旧文件，保证 Clash 可启动）
-if command -v python3 >/dev/null 2>&1; then
-    if [ ! -f "$SCRIPT_DIR/sub-nodes.yaml" ] || [ -n "$(find "$SCRIPT_DIR/sub-nodes.yaml" -mmin +1440 2>/dev/null)" ]; then
-        python3 "$SCRIPT_DIR/update_clash_nodes.py" >/dev/null 2>&1 \
-            || echo -e "${YELLOW}⚠️ 订阅节点更新失败（沿用已有节点文件）${NC}"
-    fi
-fi
-
-echo -e "\n${BLUE}🔧 启动 Clash (Mihomo) 代理...${NC}"
-CLASH_CONFIG="$SCRIPT_DIR/clash-config.yaml"
-CLASH_LOG="$OPENCLAW_LOG_ROOT/clash/clash.log"
-if [ -f "$CLASH_LOG" ] && [ "$(stat -c%s "$CLASH_LOG" 2>/dev/null || echo 0)" -gt 5242880 ]; then
-    mv "$CLASH_LOG" "$OPENCLAW_LOG_ROOT/clash/archive/clash_$(date '+%Y-%m-%d_%H-%M-%S').log"
-    touch "$CLASH_LOG"
-fi
-
-nohup "$SCRIPT_DIR/mihomo" -d "$SCRIPT_DIR" -f "$CLASH_CONFIG" >> "$CLASH_LOG" 2>&1 &
-CLASH_PID=$!
-sleep 5
-
-if ps -p $CLASH_PID > /dev/null 2>&1; then
-    echo -e "${GREEN}✅ Clash 代理已启动 (PID: $CLASH_PID)${NC}"
-    CONNECTED=false
-    for i in {1..8}; do
-        if curl -s -x http://127.0.0.1:7890 -m 5 https://api.binance.com/api/v3/ping > /dev/null 2>&1 \
-           || curl -s -x http://127.0.0.1:7890 -m 5 https://testnet.binancefuture.com/fapi/v1/ping > /dev/null 2>&1; then
-            echo -e "${GREEN}✅ 代理连接测试成功 (Binance)${NC}"
-            CONNECTED=true
-            break
-        fi
-        sleep 3
-    done
-    if [ "$CONNECTED" = false ]; then
-        echo -e "${YELLOW}⚠️ 代理连接测试未通（非致命，节点可能稍后才就绪）${NC}"
-    fi
-else
-    echo -e "${RED}❌ Clash 代理启动失败${NC}"
-fi
-
-# ── 密钥运行时注入（2026-09-22）──
-# 仓库只留 openclaw.template.json（占位符），真值存 secrets.json（不进仓库），
-# 启动前渲染出 openclaw.json。渲染失败即中止，避免网关拿空凭证启动后静默失败。
-if command -v python3 >/dev/null 2>&1; then
-    if ! python3 "$SCRIPT_DIR/render_gateway_config.py"; then
-        echo -e "${RED}❌ 网关配置渲染失败（请检查 secrets.json 的 deepseek_api_key / feishu_app_secret / gateway_auth_token），已中止启动${NC}"
-        exit 1
-    fi
-fi
-
-echo -e "\n${BLUE}🌐 启动 OpenClaw Gateway ...${NC}"
-TODAYS_LOG="/tmp/openclaw/openclaw-$(date '+%Y-%m-%d').log"
-GATEWAY_LOG="$TODAYS_LOG"
-GATEWAY_LOG_BYTES_BEFORE=0
-[ -f "$GATEWAY_LOG" ] && GATEWAY_LOG_BYTES_BEFORE=$(wc -c < "$GATEWAY_LOG" 2>/dev/null || echo 0)
-
-if [ ! -x "$SYSTEM_NODE" ]; then
-    echo -e "${RED}❌ 系统 Node 不存在: $SYSTEM_NODE${NC}"
-    exit 1
-fi
-if [ ! -f "$OPENCLAW_ENTRY" ]; then
-    echo -e "${RED}❌ openclaw 入口不存在: $OPENCLAW_ENTRY${NC}"
-    exit 1
-fi
-
-gateway_log_since_start() {
-    if [ ! -f "$GATEWAY_LOG" ]; then
-        return 1
-    fi
-    tail -c +$((GATEWAY_LOG_BYTES_BEFORE + 1)) "$GATEWAY_LOG" 2>/dev/null
-}
-
-# 冷启动时 openclaw-gateway 进程可能要 10~30 秒才出现（插件注册、锁/端口交接），
-# 这里轮询等待真实进程出现，而不是固定 sleep 后立刻判定失败。
-start_gateway_once() {
-    GATEWAY_LOG_BYTES_BEFORE=0
-    [ -f "$GATEWAY_LOG" ] && GATEWAY_LOG_BYTES_BEFORE=$(wc -c < "$GATEWAY_LOG" 2>/dev/null || echo 0)
-    nohup env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u all_proxy -u ALL_PROXY \
-        NO_PROXY="*" no_proxy="*" \
-        "$SYSTEM_NODE" "$OPENCLAW_ENTRY" gateway >>/dev/null 2>&1 &
-    local launcher=$!
-    local real
-    for _ in $(seq 1 30); do
-        real=$(resolve_gateway_pid)
-        if [ -n "$real" ]; then
-            echo "$real" > "$GATEWAY_PID_FILE"
-            echo "$real"
-            return 0
-        fi
+    local attempt
+    for ((attempt=0; attempt<10; attempt++)); do
+        [[ -z "$(service_pids "$service")" ]] && return 0
         sleep 1
     done
-    # 兜底：真实进程尚未出现但 launcher 还活着，按已拉起处理（交给下方就绪等待）
-    if ps -p "$launcher" >/dev/null 2>&1; then
-        echo "$launcher" > "$GATEWAY_PID_FILE"
-        echo "$launcher"
-        return 0
-    fi
     return 1
 }
 
-# 关键：启动后就绪等待阶段绝不再主动 stop —— v3.22 曾在此把刚拉起还没就绪的
-# gateway 误杀（SIGTERM），导致后续交接要等数分钟并误报"进程已退出"。
-GATEWAY_PID=$(start_gateway_once)
-[ -z "$GATEWAY_PID" ] && GATEWAY_PID=0
+ensure_service() {
+    local service=$1 output=$2
+    local -a pids=()
+    shift 2
+    SERVICE_PID=
+    SERVICE_STARTED=false
+    mapfile -t pids < <(service_pids "$service")
+    if (( ${#pids[@]} > 1 )); then
+        fail "$service 存在多个实例（${pids[*]}）"
+        return 1
+    fi
+    if (( ${#pids[@]} == 1 )); then
+        SERVICE_PID=${pids[0]}
+        printf '运行中 · %s（PID %s）\n' "$service" "$SERVICE_PID"
+        return 0
+    fi
+    if [[ "$service" == *.py && ! -f "$SCRIPT_DIR/$service" ]]; then
+        fail "$service 文件缺失"
+        return 1
+    fi
+    # 后台服务不继承 kj 的启动锁。
+    nohup "$@" >> "$output" 2>&1 </dev/null 9>&- &
+    SERVICE_PID=$!
+    SERVICE_STARTED=true
+    sleep 1
+    if ! kill -0 "$SERVICE_PID" 2>/dev/null; then
+        mapfile -t pids < <(service_pids "$service")
+        if (( ${#pids[@]} != 1 )); then
+            fail "$service 启动后退出，日志 $output"
+            return 1
+        fi
+        SERVICE_PID=${pids[0]}
+        SERVICE_STARTED=false
+    fi
+    printf '已拉起 · %s（PID %s）\n' "$service" "$SERVICE_PID"
+}
 
-GATEWAY_OK=false
-FEISHU_OK=false
-GATEWAY_DEAD=false
-GATEWAY_ALREADY_RUNNING_RETRIED=false
-WAIT_BUDGET=300
+python_service() {
+    local service=$1 output=$2
+    shift 2
+    ensure_service "$service" "$output" "${MORGAN_ENV[@]}" python3 "$SCRIPT_DIR/$service" "$@"
+}
 
-# launcher 立刻死掉时只给 60 秒容错，随后直接报错
-if [ "$GATEWAY_PID" -eq 0 ]; then
-    for _ in $(seq 1 60); do
-        GATEWAY_PID=$(resolve_gateway_pid)
-        [ -n "$GATEWAY_PID" ] && break
+wait_for() {
+    local attempts=$1
+    shift
+    local i
+    for ((i=0; i<attempts; i++)); do
+        "$@" && return 0
         sleep 1
     done
-    [ -z "$GATEWAY_PID" ] && GATEWAY_PID=0
-fi
+    return 1
+}
 
-if [ "$GATEWAY_PID" -eq 0 ]; then
-    GATEWAY_DEAD=true
-else
-    for i in $(seq 1 "$WAIT_BUDGET"); do
-        real=$(resolve_gateway_pid)
-        if [ -n "$real" ]; then
-            GATEWAY_PID=$real
-            echo "$GATEWAY_PID" > "$GATEWAY_PID_FILE"
+tcp_open() {
+    timeout 1 bash -c 'exec 3<>"/dev/tcp/127.0.0.1/$1"' -- "$1" 2>/dev/null
+}
+
+http_200() {
+    [[ "$(curl --noproxy '*' --silent --max-time 2 --output /dev/null --write-out '%{http_code}' "$1")" == 200 ]]
+}
+
+validate_gateway() {
+    [[ -x "$SYSTEM_NODE" && -f "$OPENCLAW_ENTRY" ]] &&
+        python3 "$SCRIPT_DIR/render_gateway_config.py" --check > "$RUN_DIR/gateway-config.log" 2>&1
+}
+
+monitor_has_lock() {
+    local status
+    [[ -f "$MONITOR_LOCK" ]] || return 1
+    flock -n -E 75 "$MONITOR_LOCK" true 2>/dev/null
+    status=$?
+    [[ "$status" -eq 75 ]]
+}
+
+gateway_ready() {
+    curl --noproxy '*' --silent --fail --max-time 2 "http://127.0.0.1:$GATEWAY_PORT/readyz" |
+        grep -qE '"ready"[[:space:]]*:[[:space:]]*true' &&
+        [[ -n "$(service_pids gateway)" ]]
+}
+
+start_gateway() {
+    local retry_on_stale_lock=${1:-true} started attempt log_offset=0 lock_pid
+    local gateway_log="$RUN_DIR/gateway.log"
+    if [[ -z "$(service_pids gateway)" ]]; then
+        if tcp_open "$GATEWAY_PORT"; then
+            fail "Gateway 端口 $GATEWAY_PORT 已有监听，日志 $RUN_DIR/gateway.log"
+            return
         fi
-
-        # 旧实例仍占锁/端口（本次启动被拒）→ 清理后重试一次
-        if [ "$GATEWAY_ALREADY_RUNNING_RETRIED" = false ] \
-            && gateway_log_since_start | grep -q "gateway already running"; then
-            echo -e "${YELLOW}   检测到 gateway already running，清理旧实例后重启...${NC}"
-            GATEWAY_ALREADY_RUNNING_RETRIED=true
-            stop_openclaw_gateway
-            sleep 2
-            GATEWAY_PID=$(start_gateway_once)
-            [ -z "$GATEWAY_PID" ] && GATEWAY_PID=0
-            [ "$GATEWAY_PID" -eq 0 ] && break
-            continue
+        if ! validate_gateway ||
+           ! python3 "$SCRIPT_DIR/render_gateway_config.py" >> "$RUN_DIR/gateway-config.log" 2>&1; then
+            fail "Gateway 配置检查或渲染失败，日志 $RUN_DIR/gateway-config.log"
+            return
         fi
-
-        gateway_log_since_start | grep -qE "listening on ws://|bind=lan|Gateway listening|gateway started" && GATEWAY_OK=true
-        gateway_log_since_start | grep -qE "feishu.*connect|lark.*websocket|feishu.*ready|feishu.*long.*connect|ws client ready|WebSocket client started|client ready" && FEISHU_OK=true
-
-        # 已就绪后提前退出（避免后续每轮重复读大日志）
-        if [ "$GATEWAY_OK" = true ] && [ "$FEISHU_OK" = true ]; then
-            break
+    fi
+    if [[ -f "$gateway_log" ]]; then
+        log_offset=$(stat -c %s -- "$gateway_log") || log_offset=0
+    fi
+    if ensure_service gateway "$gateway_log" "${DIRECT_ENV[@]}" 'NO_PROXY=*' 'no_proxy=*' \
+        setsid "$SYSTEM_NODE" "$OPENCLAW_ENTRY" gateway --port "$GATEWAY_PORT"; then
+        if [[ "$SERVICE_STARTED" == true ]]; then
+            if ! started=$(gateway_process_start "$SERVICE_PID"); then
+                fail "Gateway 进程已退出，日志 $RUN_DIR/gateway.log"
+                return
+            fi
+            if ! printf '%s %s\n' "$SERVICE_PID" "$started" > "$GATEWAY_PID_FILE"; then
+                fail "无法写入 Gateway PID 文件 $GATEWAY_PID_FILE"
+                return
+            fi
         fi
+        for ((attempt=0; attempt<240; attempt++)); do
+            if gateway_ready; then
+                printf '就绪 · Gateway（/readyz）\n'
+                return
+            fi
+            if [[ -z "$(service_pids gateway)" ]]; then
+                if [[ "$retry_on_stale_lock" == true && "$SERVICE_STARTED" == true ]]; then
+                    lock_pid=$(tail -c "+$((log_offset + 1))" "$gateway_log" |
+                        sed -nE 's/.*Gateway failed to start: gateway already running \(pid ([1-9][0-9]*)\); lock timeout.*/\1/p' |
+                        tail -n 1)
+                    if [[ -n "$lock_pid" && ! -e "/proc/$lock_pid" ]] &&
+                       ! kill -0 "$lock_pid" 2>/dev/null && ! tcp_open "$GATEWAY_PORT"; then
+                        printf '重试 · Gateway 上次启动报告的锁 PID %s 已退出\n' "$lock_pid"
+                        start_gateway false
+                        return
+                    fi
+                fi
+                fail "Gateway 进程已退出，日志 $gateway_log"
+                return
+            fi
+            sleep 1
+        done
+        if http_200 "http://127.0.0.1:$GATEWAY_PORT/healthz"; then
+            fail "Gateway 已响应，消息渠道尚未就绪，日志 $RUN_DIR/gateway.log"
+        else
+            fail "Gateway 进程仍在，HTTP 探针超时，日志 $RUN_DIR/gateway.log"
+        fi
+    fi
+}
 
-        [ $((i % 30)) -eq 0 ] && echo -e "${YELLOW}   ⏳ 等待 Gateway 就绪中（${i}s / ${WAIT_BUDGET}s）...${NC}"
-        sleep 1
+main() {
+    local restart=false gateway_only=false service command clash_available=true
+    if [[ "${1:-}" == --help && $# -eq 1 ]]; then
+        printf '用法：%s [--restart | --gateway-only]\n默认只补启动缺少的服务。\n' "$0"
+        return 0
+    elif [[ "${1:-}" == --restart && $# -eq 1 ]]; then
+        restart=true
+    elif [[ "${1:-}" == --gateway-only && $# -eq 1 ]]; then
+        gateway_only=true
+    elif (( $# )); then
+        printf '未知参数，请用 --help 查看用法。\n' >&2
+        return 2
+    fi
+    if [[ ! "$GATEWAY_PORT" =~ ^[1-9][0-9]{0,4}$ ]] || (( GATEWAY_PORT > 65535 )); then
+        printf '无效的 Gateway 端口。\n' >&2
+        return 2
+    fi
+    for command in flock pgrep python3 curl timeout nohup setsid; do
+        command -v "$command" >/dev/null || { printf '缺少命令 %s\n' "$command" >&2; return 1; }
     done
-fi
-
-if [ "$GATEWAY_DEAD" = true ] || ! is_gateway_running; then
-    echo -e "${RED}❌ Gateway 未能启动${NC}"
-    echo -e "${RED}   常见原因：lock 未释放、端口被占、飞书凭据错误${NC}"
-    echo -e "${YELLOW}   本次启动日志最后 30 行：${NC}"
-    LOG_NEW=$(gateway_log_since_start)
-    if [ -n "$LOG_NEW" ]; then
-        echo "$LOG_NEW" | tail -30 | sed 's/^/   /'
-    else
-        echo -e "${YELLOW}   （本次启动尚无日志输出，以下为完整日志尾部）${NC}"
-        tail -30 "$GATEWAY_LOG" 2>/dev/null | sed 's/^/   /'
+    mkdir -p "$RUN_DIR" "$LOG_DIR"/{trading,watchdog,news,clash,alerts,gateway,dashboard}/archive || return 1
+    exec 9>"$RUN_DIR/kj.lock" || return 1
+    if ! flock -n 9; then
+        printf 'kj.sh 已在执行。\n' >&2
+        return 1
     fi
-    rm -f "$GATEWAY_PID_FILE"
-else
-    GW_PID=$(resolve_gateway_pid || echo "$GATEWAY_PID")
-    echo "$GW_PID" > "$GATEWAY_PID_FILE" 2>/dev/null || true
-    if [ "$GATEWAY_OK" = true ] && [ "$FEISHU_OK" = true ]; then
-        echo -e "${GREEN}✅ OpenClaw Gateway 已就绪 (PID: $GW_PID)${NC}"
-        echo -e "${GREEN}✅ 飞书长连接已建立${NC}"
-    elif [ "$GATEWAY_OK" = true ]; then
-        echo -e "${GREEN}✅ OpenClaw Gateway 后台运行中 (PID: $GW_PID)${NC}"
-        echo -e "${YELLOW}⚠️ 飞书长连接状态未确认，查看日志：tail -f $GATEWAY_LOG${NC}"
-    else
-        echo -e "${YELLOW}⚠️ Gateway 进程存活但就绪日志未出现（可能仍在初始化），查看：tail -f $GATEWAY_LOG${NC}"
+    cd "$SCRIPT_DIR" || return 1
+    export NODE_COMPILE_CACHE=/var/tmp/openclaw-compile-cache OPENCLAW_NO_RESPAWN=1
+    mkdir -p "$NODE_COMPILE_CACHE" /tmp/openclaw || return 1
+
+    if [[ "$gateway_only" == true ]]; then
+        start_gateway
+        (( ${#FAILURES[@]} == 0 ))
+        return
     fi
-fi
 
-echo -e "\n${BLUE}📰 启动新闻抓取守护进程（每小时周期性抓取）...${NC}"
-cd "$SCRIPT_DIR"
-nohup python3 news_fetcher_daemon.py >/dev/null 2>&1 &
-NEWS_PID=$!
-sleep 2
-if ps -p $NEWS_PID > /dev/null 2>&1; then
-    echo -e "${GREEN}✅ 新闻守护进程已启动 (PID: $NEWS_PID)${NC}"
-else
-    echo -e "${RED}❌ 新闻守护进程启动失败${NC}"
-fi
-
-echo -e "\n${BLUE}💰 自动交易模块${NC}"
-echo -e "${GREEN}✅ binance_auto_trade.py 由信号监控按需调用（无需独立启动）${NC}"
-
-echo -e "\n${BLUE}📊 启动信号监控主进程...${NC}"
-cd "$SCRIPT_DIR"
-nohup python3 crypto_signal_monitor.py >/dev/null 2>&1 &
-SIGNAL_PID=$!
-echo $SIGNAL_PID > "$PID_FILE"
-sleep 3
-if ps -p $SIGNAL_PID > /dev/null 2>&1; then
-    echo -e "${GREEN}✅ 信号监控已启动 (PID: $SIGNAL_PID)${NC}"
-else
-    echo -e "${RED}❌ 信号监控启动失败${NC}"
-    rm -f "$PID_FILE"
-fi
-
-echo -e "\n${BLUE}⏰ 启动作息提醒调度器...${NC}"
-REMINDER_SCRIPT="$SCRIPT_DIR/reminder_scheduler.py"
-if [ -f "$REMINDER_SCRIPT" ]; then
-    nohup python3 "$REMINDER_SCRIPT" >/dev/null 2>&1 &
-    REMINDER_PID=$!
-    sleep 2
-    if ps -p $REMINDER_PID > /dev/null 2>&1; then
-        echo -e "${GREEN}✅ 作息提醒调度器已启动 (PID: $REMINDER_PID)${NC}"
-    else
-        echo -e "${RED}❌ 作息提醒调度器启动失败${NC}"
+    if [[ "$restart" == true ]]; then
+        if [[ ! -s "$SCRIPT_DIR/mihomo" || ! -s "$SCRIPT_DIR/clash-config.yaml" ]]; then
+            printf 'Clash 程序或配置缺失，服务未停止。\n' >&2
+            return 1
+        fi
+        if ! validate_gateway; then
+            printf 'Gateway 预检失败，服务未停止。日志 %s/gateway-config.log\n' "$RUN_DIR" >&2
+            return 1
+        fi
+        stop_service mihomo || fail "Clash 未能停止"
     fi
-else
-    echo -e "${YELLOW}⚠️ 未找到提醒调度脚本: $REMINDER_SCRIPT${NC}"
-fi
 
-echo -e "\n${BLUE}📊 启动量化周报调度器（每周一 09:00 推送盈亏比验证周报）...${NC}"
-WEEKLY_SCRIPT="$SCRIPT_DIR/weekly_scheduler.py"
-if [ -f "$WEEKLY_SCRIPT" ]; then
-    nohup python3 "$WEEKLY_SCRIPT" >/dev/null 2>&1 &
-    WEEKLY_PID=$!
-    sleep 2
-    if ps -p $WEEKLY_PID > /dev/null 2>&1; then
-        echo -e "${GREEN}✅ 周报调度器已启动 (PID: $WEEKLY_PID)${NC}"
-    else
-        echo -e "${RED}❌ 周报调度器启动失败${NC}"
+    local refresh_nodes=false
+    if [[ ! -s "$SCRIPT_DIR/mihomo" || ! -s "$SCRIPT_DIR/clash-config.yaml" ]] ||
+       ! { [[ -x "$SCRIPT_DIR/mihomo" ]] || chmod +x -- "$SCRIPT_DIR/mihomo"; }; then
+        clash_available=false
+        fail "Clash 程序或配置不可用"
+    elif [[ -z "$(service_pids mihomo)" ]]; then
+        refresh_nodes=true
+        if [[ ! -s "$SCRIPT_DIR/sub-nodes.yaml" ]]; then
+            timeout 30 python3 "$SCRIPT_DIR/update_clash_nodes.py" >> "$RUN_DIR/clash-nodes.log" 2>&1
+            refresh_nodes=false
+        fi
+        local clash_log="$LOG_DIR/clash/clash.log" size=0
+        if [[ -f "$clash_log" ]]; then size=$(stat -c %s -- "$clash_log" 2>/dev/null || printf 0); fi
+        if (( size > 5242880 )); then
+            mv -- "$clash_log" "$LOG_DIR/clash/archive/clash_$(date '+%Y-%m-%d_%H-%M-%S').log"
+        fi
     fi
-else
-    echo -e "${YELLOW}⚠️ 未找到周报调度脚本: $WEEKLY_SCRIPT${NC}"
+    if [[ "$clash_available" == true ]] &&
+        ensure_service mihomo "$LOG_DIR/clash/clash.log" "${DIRECT_ENV[@]}" \
+        "$SCRIPT_DIR/mihomo" -d "$SCRIPT_DIR" -f "$SCRIPT_DIR/clash-config.yaml" &&
+        wait_for 12 tcp_open "$CLASH_PORT"; then
+        if [[ "$restart" == true ]]; then
+            # 先停看门狗，避免它在交易监控交接期间补拉旧实例。
+            if stop_service crypto_monitor_watchdog.py; then
+                stop_service crypto_signal_monitor.py || fail "交易监控未能停止"
+            else
+                fail "看门狗未能停止，保留当前交易监控"
+            fi
+        fi
+        if python_service crypto_signal_monitor.py "$RUN_DIR/monitor-startup.log"; then
+            printf '%s\n' "$SERVICE_PID" > "$MONITOR_PID_FILE"
+            wait_for 15 monitor_has_lock || fail "交易监控单实例锁未确认，日志 $RUN_DIR/monitor-startup.log"
+        fi
+        python_service crypto_monitor_watchdog.py "$RUN_DIR/watchdog-startup.log"
+        if [[ "$refresh_nodes" == true && -n "$(find "$SCRIPT_DIR/sub-nodes.yaml" -mmin +1440 -print 2>/dev/null)" ]]; then
+            # 更新订阅有超时，放在监控恢复之后。
+            nohup timeout 30 python3 "$SCRIPT_DIR/update_clash_nodes.py" >> "$RUN_DIR/clash-nodes.log" 2>&1 </dev/null 9>&- &
+        fi
+        # 每次执行至多一次公开探测，避免在币安限流时反复请求。
+        if [[ "$(curl --noproxy '' --proxy "$CLASH_PROXY_URL" --silent --max-time 5 \
+            --output /dev/null --write-out '%{http_code}' https://testnet.binancefuture.com/fapi/v1/ping)" != 200 ]]; then
+            fail "Clash 已监听，但币安测试网探测未返回 HTTP 200"
+        fi
+        if [[ "$restart" == true ]]; then
+            for service in news_entry_shadow.py jin10_collector.py news_digest.py news_fetcher_daemon.py mainnet_rsi_shadow.py mainnet_account_reader.py \
+                reminder_scheduler.py weekly_scheduler.py; do
+                stop_service "$service" || fail "$service 未能停止"
+            done
+        fi
+        python_service news_fetcher_daemon.py "$RUN_DIR/news-fetcher-startup.log"
+        if python_service jin10_collector.py "$LOG_DIR/news/jin10_collector.log" --watch; then
+            printf '%s\n' "$SERVICE_PID" > "$LOG_DIR/news/jin10_collector.pid"
+        fi
+        if python_service news_entry_shadow.py "$LOG_DIR/news/news_entry_shadow.log" --watch; then
+            printf '%s\n' "$SERVICE_PID" > "$LOG_DIR/news/news_entry_shadow.pid"
+        fi
+        if python_service news_digest.py "$LOG_DIR/dashboard/news_digest.log" --watch; then
+            printf '%s\n' "$SERVICE_PID" > "$LOG_DIR/dashboard/news_digest.pid"
+        fi
+        python_service mainnet_rsi_shadow.py "$RUN_DIR/mainnet-rsi-shadow.log" --watch
+        python_service mainnet_account_reader.py "$RUN_DIR/mainnet-account.log" --watch
+        python_service reminder_scheduler.py "$RUN_DIR/reminder-startup.log"
+        python_service weekly_scheduler.py "$RUN_DIR/weekly-startup.log"
+    else
+        fail "Clash 未就绪，依赖代理的服务等待下次启动"
+    fi
+
+    if [[ "$restart" == true ]]; then
+        stop_service trading_dashboard.py || fail "交易看板未能停止"
+    fi
+    if python_service trading_dashboard.py "$LOG_DIR/dashboard/dashboard.log"; then
+        if wait_for 10 http_200 "http://127.0.0.1:$DASHBOARD_PORT/"; then
+            printf '%s\n' "$SERVICE_PID" > "$LOG_DIR/dashboard/dashboard.pid"
+            printf '就绪 · 交易看板（127.0.0.1:%s）\n' "$DASHBOARD_PORT"
+        else
+            fail "看板 HTTP 未就绪，日志 $LOG_DIR/dashboard/dashboard.log"
+        fi
+    fi
+    if [[ "$restart" == true ]]; then
+        stop_service gateway || fail "Gateway 未能停止，保留现有进程"
+    fi
+    start_gateway
+
+    if (( ${#FAILURES[@]} )); then
+        printf '启动检查结束，%s 个问题。日志目录 %s\n' "${#FAILURES[@]}" "$LOG_DIR" >&2
+        return 1
+    fi
+    printf '启动检查通过。日志目录 %s\n' "$LOG_DIR"
+}
+
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+    main "$@"
 fi
-
-echo -e "\n${BLUE}🐕 启动看门狗（监控进程崩溃自动重启）...${NC}"
-cd "$SCRIPT_DIR"
-nohup python3 crypto_monitor_watchdog.py >/dev/null 2>&1 &
-WATCHDOG_PID=$!
-sleep 2
-if ps -p $WATCHDOG_PID > /dev/null 2>&1; then
-    echo -e "${GREEN}✅ 看门狗已启动 (PID: $WATCHDOG_PID)${NC}"
-else
-    echo -e "${RED}❌ 看门狗启动失败${NC}"
-fi
-
-echo -e "\n${BLUE}==============================================${NC}"
-echo -e "${BLUE}📋 当前运行进程${NC}"
-echo -e "${BLUE}==============================================${NC}"
-ps aux | grep -E "crypto_signal_monitor|crypto_monitor_watchdog|news_fetcher_daemon|crypto_news_fetcher|reminder_scheduler|weekly_scheduler|mihomo|openclaw-gateway" | grep -v grep
-
-echo -e "\n${BLUE}==============================================${NC}"
-echo -e "${GREEN}✅ v3.24 kj 启动完成${NC}"
-echo -e "${BLUE}==============================================${NC}\n"
-
-echo -e "${BLUE}📁 日志目录: $OPENCLAW_LOG_ROOT${NC}"
-echo -e "  - 交易: $OPENCLAW_LOG_ROOT/trading/monitor.log （>10MB 自动归档）"
-echo -e "  - 看门狗: $OPENCLAW_LOG_ROOT/watchdog/watchdog.log"
-echo -e "  - 新闻: $OPENCLAW_LOG_ROOT/news/news.log"
-echo -e "  - Clash: $OPENCLAW_LOG_ROOT/clash/clash.log"
-echo -e "  - 整点备份: $OPENCLAW_LOG_ROOT/alerts/hourly_YYYY-MM-DD.log"
-echo -e "  - Gateway: $GATEWAY_LOG\n"
-
-echo -e "${YELLOW}💡 查看实时日志: tail -f $GATEWAY_LOG${NC}"
-echo -e "${YELLOW}💡 清理 PID 文件: rm -f $PID_FILE $GATEWAY_PID_FILE${NC}\n"

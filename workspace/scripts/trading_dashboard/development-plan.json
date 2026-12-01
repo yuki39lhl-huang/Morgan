@@ -1,0 +1,24 @@
+{
+  "updated": "2026-12-01",
+  "items": [
+    {"id":"trailing-profit","status":"shadow","title":"异动跟踪止盈","detail":"行情有利变化达到 3% 后跟踪，浮盈回吐 35% 时模拟退出。用新成交核对扣费收益、回吐和回撤。"},
+    {"id":"holding-period","status":"shadow","title":"异动持仓时长对照","detail":"持续比较 30／60／120 分钟，已支持单独统计 2 倍成交额门槛生效后的样本。测试网执行 60 分钟到期退出。"},
+    {"id":"anomaly-confirmation","status":"shadow","title":"异动等待后的二次入场","detail":"对比只等回踩与放量突破。已增设最多 4 个影子专用 K 线订阅，并区分盘口连接失败、超时和无报价，待首笔完整对照。"},
+    {"id":"fast-breakout-long","status":"shadow","title":"突破做多即时确认","detail":"用同批测试网盘口对比立即进、15 秒内确认和 30 秒内回踩收回，以首个可成交盘口后同一时点的估算盈亏比较。"},
+    {"id":"rsi-ai","status":"shadow","title":"RSI 加新闻的入场判断","detail":"比较纯行情与结合新闻后的立即、等一根、跳过，复核下一根小时线和实际成交。"},
+    {"id":"news-first-fill","status":"verify","title":"新闻首笔测试网成交","detail":"自动开仓已启用，待首笔自然信号验收合约核验、成交、退出和账本归因。"},
+    {"id":"anomaly-quote-coverage","status":"verify","title":"异动盘口稳定性","detail":"公开盘口已优先直连并区分失败原因，继续核对覆盖率和订单拦截。"},
+    {"id":"jin10-quota","status":"released","title":"金十采集额度优化","detail":"每 65 秒采集，全天最多约 1,330 次。额度耗尽时按金十返回的刷新时间恢复采集。"},
+    {"id":"scale-out","status":"planned","title":"分批止盈","detail":"讨论方案。待独立定义减仓比例、剩余仓位退出和手续费口径，再做影子测试。"},
+    {"id":"scale-in","status":"planned","title":"顺势加仓","detail":"讨论方案。先定义单币总敞口、加仓触发和保护单更新，当前策略按原仓位管理。"},
+    {"id":"mainnet-anomaly-quote-pair","status":"verify","title":"实盘与测试网异动盘口对照","detail":"对同一批有方向的异动信号采集两边公开盘口，比较价差、最优档深度和 5／15 分钟扣费估算。待积累可配对样本。"},
+    {"id":"mainnet-execution","status":"planned","title":"实盘下单验收","detail":"已核验账户、普通与条件挂单、账户模式、BTC 费率及样本合约精度。当前实盘为双向持仓，待决定适配方式，再验收实盘保护单、减仓和独立对账。"},
+    {"id":"aoying-x-feed","status":"blocked","title":"熬鹰 X 发帖观察","detail":"用官方 API 获取原帖，记录发布时间与采集时间。交易观点和自述仓位供观察，待配置 X API 凭证并验证延迟。","url":"https://x.com/thankUcrypto","linkLabel":"查看 X 账号"},
+    {"id":"copy-preview","status":"blocked","title":"熬鹰同步模拟跟单","detail":"待核验可授权取得的开仓、加减仓和平仓事件，以及事件延迟和覆盖率。公开帖子可辅助核对。"},
+    {"id":"anomaly-volume-filter","status":"released","title":"异动开仓成交额门槛","detail":"测试网已启用。近 3 分钟成交额达到基准 2 倍才进入开仓检查，低成交额信号继续留档。"},
+    {"id":"three-way-ledger","status":"released","title":"三路盈亏与共享风控","detail":"RSI、新闻、异动统一使用平仓账本，已接入快照、飞书和日亏熔断。"},
+    {"id":"dynamic-mark","status":"released","title":"异动与新闻持仓标记价","detail":"虚拟盘按当前持仓补齐标记价，并标识部分持仓缺价时的盈亏合计。"},
+    {"id":"market-switch","status":"released","title":"虚拟盘／实盘统一看板","detail":"同一套总览、异动、账本和新闻布局。实盘使用主网 K 线与只读账户数据，实盘成交账本待接入。"},
+    {"id":"anomaly-testnet-entry","status":"released","title":"异动测试网自动开平仓","detail":"已核对实际成交和账本。现行退出由保护止损和 60 分钟到期规则管理。"}
+  ]
+}

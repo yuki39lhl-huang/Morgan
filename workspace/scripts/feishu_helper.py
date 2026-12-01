@@ -122,8 +122,8 @@ def _send_raw(receive_id: str, receive_id_type: str, msg_type: str, content: str
     return False
 
 
-def push_card(title: str, elements: list, template: str = "blue") -> bool:
-    """推送飞书卡片消息到目标群。"""
+def push_card(title: str, elements: list, template: str = "blue", header: bool = True) -> bool:
+    """推送飞书卡片消息到目标群。header 为假时不画标题栏，让卡片正文自己带标题。"""
     chat_id = _load_chat_id()
     if not chat_id:
         print("[helper] 找不到 feishu_chat_id，无法发送")
@@ -131,12 +131,13 @@ def push_card(title: str, elements: list, template: str = "blue") -> bool:
 
     card_content = {
         "config": {"wide_screen_mode": True},
-        "header": {
-            "template": template,
-            "title": {"tag": "plain_text", "content": title},
-        },
         "elements": elements,
     }
+    if header:
+        card_content["header"] = {
+            "template": template,
+            "title": {"tag": "plain_text", "content": title},
+        }
     return _send_raw(
         chat_id,
         "chat_id",
@@ -153,6 +154,15 @@ def send_text_message(text: str, receive_id: str, receive_id_type: str = "open_i
         "text",
         json.dumps({"text": text}, ensure_ascii=False),
     )
+
+
+def send_group_text_message(text: str) -> bool:
+    """向市场播报使用的群聊发送纯文本。"""
+    chat_id = _load_chat_id()
+    if not chat_id:
+        print("[helper] 找不到 feishu_chat_id，无法发送群消息")
+        return False
+    return send_text_message(text, chat_id, "chat_id")
 
 
 def md(text: str) -> dict:
